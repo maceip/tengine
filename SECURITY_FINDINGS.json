@@ -1,0 +1,53 @@
+[
+  {
+    "severity": "MEDIUM",
+    "location": "src/core/nginx.c",
+    "title": "master_env directive allows unrestricted environment variable injection in master process",
+    "description": "The Tengine-specific 'master_env' directive (guarded by T_NGX_MASTER_ENV) calls setenv() directly in the master process during configuration parsing without any validation of the variable name. Unlike the standard 'env' directive which stores variables for later propagation via ngx_set_environment(), master_env immediately mutates the master process's environ. This allows setting security-sensitive environment variables such as LD_PRELOAD, GCONV_PATH, OPENSSL_CONF, LD_LIBRARY_PATH, or MALLOC_CHECK_ in the context of the master process, which typically runs as root before privilege drop.",
+    "impact": "An operator with nginx config write access but without root shell access can inject arbitrary environment variables into the master process. While workers receive a sanitized environment via ngx_set_environment() (which reads from the saved ngx_os_environ snapshot), the master process itself — and any libraries loaded within it (OpenSSL, PCRE, zlib) — will observe the injected variables via getenv(). Variables like OPENSSL_CONF can redirect OpenSSL's configuration, and GCONV_PATH can trigger arbitrary shared library loads when glibc character conversion functions are called. Any subprocess exec'd from the master (e.g., binary upgrade via ngx_exec_new_binary on platforms where setenv modifies the environ array in-place) could also inherit injected variables.",
+    "attack_path": "1. Attacker gains nginx config write access (e.g., via a config management system, shared hosting panel, or container orchestration). 2. Attacker adds 'master_env GCONV_PATH=/tmp/evil' or 'master_env OPENSSL_CONF=/tmp/evil.cnf' to the main config context. 3. On nginx reload (HUP signal), the master process parses the config and executes setenv() at line 1759, injecting the variable into its own process environment before any privilege drop occurs. 4. Any glibc charset conversion or OpenSSL operation in the master process that consults these environment variables can be hijacked. 5. No variable name blocklist or allowlist is enforced.",
+    "evidence": [
+      "src/core/nginx.c:1724 - #if (T_NGX_MASTER_ENV) guard",
+      "src/core/nginx.c:1727 - ngx_master_set_env function definition",
+      "src/core/nginx.c:1759 - setenv((char *) key, (char *) v, 0) with no name validation",
+      "src/core/nginx.c:158-167 - master_env directive registration as NGX_MAIN_CONF|NGX_DIRECT_CONF"
+    ],
+    "remediation": "Add a blocklist check before the setenv() call to reject known-dangerous variable names: LD_PRELOAD, LD_LIBRARY_PATH, GCONV_PATH, OPENSSL_CONF, LD_AUDIT, LD_PROFILE, HOSTALIASES, LOCALDOMAIN, RES_OPTIONS, TMPDIR, IFS, and any name starting with 'LD_'. Alternatively, implement an allowlist of permitted variable name patterns. Consider whether master_env is still necessary given that the standard 'env' directive already handles worker environment propagation.",
+    "verified": true
+  },
+  {
+    "severity": "MEDIUM",
+    "location": "modules/ngx_http_upstream_keepalive_module/ngx_http_upstream_keepalive_module.c",
+    "title": "u_char counter overflow in keepalive slice causes per-slice connection limit bypass and count leak on eviction",
+    "description": "The Tengine keepalive slice extension tracks per-slice-key cached connection counts using a u_char (uint8_t) field 'count' in ngx_http_upstream_keepalive_node_t (line 40). This field can represent values 0-255, but the configurable slice_conn limit (ngx_int_t, line 29) can exceed 255. When slice_conn > 255, the limit check 'ukn->count >= n' (line 828) can never evaluate to true because ukn->count wraps from 255 to 0 on increment, completely disabling per-slice connection limiting. Additionally, the connection eviction path (lines 859-867) closes an evicted connection and reuses its cache slot but never decrements the evicted item's node count (item->node->count--), causing a monotonic count leak that prematurely exhausts the per-slice limit.",
+    "impact": "Two related impacts: (1) If slice_conn is configured above 255, the per-slice connection limit is silently disabled — a single slice key can monopolize the entire keepalive pool, causing denial of service to other upstream groups or slice keys. An attacker who can influence the slice key value (e.g., via URI parameters included in the complex value) can starve other tenants/routes of keepalive connections. (2) Even with slice_conn <= 255, the eviction count leak causes the effective per-slice count to inflate over time. After enough evictions, legitimate slices are denied keepalive connections because their count falsely indicates the limit is reached, degrading performance.",
+    "attack_path": "1. Admin configures 'keepalive 1024 slice_key=$host slice_conn=300' (or any value > 255). 2. Attacker sends sustained traffic to a single Host header value, causing 256+ connections to that slice key. 3. At count=255, the u_char wraps to 0 on the next increment (line 884). 4. The check 'ukn->count >= 300' evaluates to '0 >= 300' = false, bypassing the limit. 5. The attacker's slice key continues accumulating connections until it consumes all 1024 keepalive slots. 6. For the eviction leak: under sustained mixed traffic, the eviction path (lines 861-867) closes old connections without decrementing their node's count. Over hours of operation, all slice nodes' counts inflate to the limit, preventing any new keepalive connections from being cached.",
+    "evidence": [
+      "modules/ngx_http_upstream_keepalive_module/ngx_http_upstream_keepalive_module.c:40 - u_char count field in ngx_http_upstream_keepalive_node_t",
+      "modules/ngx_http_upstream_keepalive_module/ngx_http_upstream_keepalive_module.c:828 - limit check: if (ukn && ukn->count >= n)",
+      "modules/ngx_http_upstream_keepalive_module/ngx_http_upstream_keepalive_module.c:884 - ukn->count++ (wraps at 255)",
+      "modules/ngx_http_upstream_keepalive_module/ngx_http_upstream_keepalive_module.c:859-867 - eviction path missing item->node->count-- before reuse",
+      "modules/ngx_http_upstream_keepalive_module/ngx_http_upstream_keepalive_module.c:988-989 - close_handler correctly decrements count (contrast with eviction path)"
+    ],
+    "remediation": "Change the 'count' field type from u_char to ngx_uint_t (or at minimum u_short) to match the range of configurable slice_conn values. Add a configuration-time check that slice_conn does not exceed the counter's maximum representable value. For the eviction leak, add 'if (item->node) { item->node->count--; }' between lines 867 and 869, mirroring the decrement in ngx_http_upstream_keepalive_close_handler (line 988-989).",
+    "verified": true
+  },
+  {
+    "severity": "MEDIUM",
+    "location": "src/core/ngx_string.c",
+    "title": "Signed integer overflow (undefined behavior) in ngx_atoll enables improved_if comparison bypass",
+    "description": "The ngx_atoll() function (line 996, guarded by T_NGX_HTTP_IMPROVED_IF) parses arbitrary-length digit strings into a 'long long' without overflow checking during accumulation. The expression 'value = value * 10 + (*line - '0')' (line 1009) can overflow signed long long for inputs exceeding 19 digits. The post-loop check 'if (value < 0) return NGX_ERROR' (line 1012) is intended to catch overflow, but relies on undefined behavior: since 'value' is initialized to 0 and only incremented by non-negative amounts, a standards-compliant optimizing compiler (e.g., GCC/Clang at -O2 without -fwrapv) may legally assume signed overflow cannot occur and eliminate this check as dead code. The result is that an overflowed value passes through as a valid (but incorrect) number, used directly in the improved_if comparison operators (>, <, >=, <=) in ngx_http_script_greater_code and related functions.",
+    "impact": "If an improved_if directive compares an attacker-controlled variable (such as $arg_*, $http_*, or $cookie_*) using numeric comparison operators, an attacker can craft a numeric string that overflows ngx_atoll and produces an arbitrary 'long long' value. This can invert the intended comparison logic, bypassing access controls or routing rules. For example, a config like 'if ($arg_credits > 0) { allow_access; }' could be bypassed by sending a credits parameter with a 20+ digit value that overflows to a negative number or to zero, causing the comparison to evaluate incorrectly.",
+    "attack_path": "1. Admin configures an improved_if condition that gates security-relevant behavior on a numeric comparison of an attacker-controlled variable, e.g., 'if ($arg_level > 5)'. 2. Attacker sends a request with a parameter value exceeding 19 digits, e.g., '?level=99999999999999999999'. 3. ngx_atoll() processes the string; at line 1009, 'value * 10' overflows signed long long (undefined behavior). 4. With optimizing compilers, the 'if (value < 0)' check at line 1012 may be elided, passing the corrupted value to the caller. 5. In ngx_http_script_greater_code (ngx_http_script.c:1610), the comparison 'res_n > val_n' uses the corrupted value, potentially inverting the intended logic. 6. The attacker bypasses the if-guarded access control.",
+    "evidence": [
+      "src/core/ngx_string.c:996 - ngx_atoll function definition: long long ngx_atoll(u_char *line, size_t n)",
+      "src/core/ngx_string.c:1009 - value = value * 10 + (*line - '0') without overflow guard",
+      "src/core/ngx_string.c:1012 - if (value < 0) return NGX_ERROR — UB-dependent overflow check",
+      "src/http/ngx_http_script.c:1598 - val_n = ngx_atoll(val->data, val->len) in greater_code",
+      "src/http/ngx_http_script.c:1610 - if (res_n > val_n) comparison using potentially overflowed values",
+      "src/http/modules/ngx_http_rewrite_module.c:733 - improved_if '>' operator registration"
+    ],
+    "remediation": "Replace the post-hoc negative check with a pre-multiplication overflow guard. Before each 'value = value * 10 + digit', check that 'value <= (LLONG_MAX - digit) / 10'. Alternatively, cap the accepted string length to 18 characters (the maximum number of digits in a valid signed 64-bit integer). Adding the compiler flag -fwrapv would make the current check reliable but does not fix the underlying UB and is not guaranteed to be present across all build configurations.",
+    "verified": true
+  }
+]
