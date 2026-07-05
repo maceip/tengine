@@ -1,0 +1,66 @@
+[
+  {
+    "severity": "MEDIUM",
+    "location": "modules/ngx_http_reqstat_module/ngx_http_reqstat_module.c",
+    "title": "Unauthenticated req_status_show Handler Exposes Internal Server Metrics",
+    "description": "The ngx_http_reqstat_show_handler (line 1113) serves detailed internal server statistics to any HTTP client without any authentication or access control checks. The handler is registered as a content handler via the 'req_status_show' directive (line 447: clcf->handler = ngx_http_reqstat_show_handler). The handler directly iterates over shared memory zones and emits per-key statistics including: zone key names (which typically contain server names, hostnames, or upstream identifiers from the nginx variable used in req_status_zone), bytes_in/bytes_out counters, connection totals, request totals, detailed HTTP status code breakdowns (2xx/3xx/4xx/5xx with per-code granularity for 200/206/302/304/403/404/416/499/500/502/503/504/508), response times, upstream request counts, upstream response times, upstream tries, and any user-defined custom metric variables. No authentication middleware is applied by the module itself.",
+    "impact": "An unauthenticated remote attacker can enumerate internal server/upstream topology through zone key names (which are derived from nginx variables like $host or $server_name), assess traffic volume and patterns, identify error-prone backends (high 5xx rates), measure response times to identify slow services, and use this intelligence for targeted attacks. The detailed status code breakdown reveals which URLs return 403/404 (useful for probing access control), and traffic volume data assists in timing DDoS attacks or identifying low-traffic windows for exploitation.",
+    "attack_path": "1. Attacker discovers the req_status_show endpoint (e.g., via common path scanning for /req_status, /status, etc. or from configuration disclosure).\n2. Attacker sends GET request to the endpoint.\n3. Handler at line 1113 executes with no auth check - proceeds directly to iterating shared memory zones.\n4. Lines 1148-1223: For each zone, all rbtree nodes are traversed and their keys and all counter values are serialized into the response.\n5. Line 1182: Zone key names (typically hostnames/server names from $host variable) are emitted as the first CSV field.\n6. Lines 1201-1216: All 29 built-in counter fields plus any user-defined fields are emitted.\n7. Attacker receives complete operational intelligence about all monitored virtual hosts/upstreams.",
+    "evidence": [
+      "modules/ngx_http_reqstat_module/ngx_http_reqstat_module.c:447 (handler registration: clcf->handler = ngx_http_reqstat_show_handler)",
+      "modules/ngx_http_reqstat_module/ngx_http_reqstat_module.c:1113-1241 (show_handler with no auth check)",
+      "modules/ngx_http_reqstat_module/ngx_http_reqstat_module.c:1182 (zone key name leaked: ngx_slprintf with node->data)",
+      "modules/ngx_http_reqstat_module/ngx_http_reqstat_module.c:1201-1216 (all counter fields emitted)"
+    ],
+    "remediation": "Add access control checks at the beginning of ngx_http_reqstat_show_handler, either through the ngx_http_access_module integration (allow/deny directives), a dedicated authentication directive for the reqstat module, or at minimum document that this handler MUST be protected by location-level access controls (e.g., allow 127.0.0.1; deny all;). Consider also adding a configuration option to suppress zone key names from the output.",
+    "verified": true
+  },
+  {
+    "severity": "MEDIUM",
+    "location": "modules/ngx_debug_pool/ngx_http_debug_pool_module.c",
+    "title": "Unauthenticated debug_pool Handler Exposes Internal Memory Pool Statistics and PID",
+    "description": "The ngx_http_debug_pool_handler (line 60) exposes detailed memory pool allocation statistics to any HTTP client without authentication. The handler is registered via the 'debug_pool' directive (line 171: clcf->handler = ngx_http_debug_pool_handler). The response includes: the nginx worker process PID (line 124: ngx_sprintf with ngx_pid), and for each pool allocation site: the allocation size, current allocation count, cumulative allocation count, large allocation count, and the C function name that performed the allocation (line 132-134: stat->size, stat->num, stat->cnum, stat->lnum, stat->func). A summary line with total memory usage is also included.",
+    "impact": "An unauthenticated remote attacker obtains: (1) The worker process PID, which is useful for ASLR bypass techniques, /proc/PID enumeration, and targeted signal-based attacks. (2) Detailed memory allocation patterns including function names from the binary, which reveals the compilation profile, enabled modules, and internal code structure. (3) Memory consumption data that can be used to gauge server capacity and craft memory exhaustion attacks. (4) Function name strings (stat->func) that reveal the exact nginx build configuration and can expose custom or third-party module names.",
+    "attack_path": "1. Attacker discovers the debug_pool endpoint through path scanning.\n2. Attacker sends GET request to the endpoint.\n3. Handler at line 60 executes with no auth - only checks method is GET (line 66).\n4. Line 80: ngx_http_debug_pool_buf is called to build response.\n5. Line 124: Worker PID is written to response buffer.\n6. Lines 130-139: All pool statistics entries are iterated, emitting size/count/function-name for each allocation site.\n7. Lines 154-155: Summary with total memory is appended.\n8. Attacker receives detailed internal memory layout information.",
+    "evidence": [
+      "modules/ngx_debug_pool/ngx_http_debug_pool_module.c:171 (handler registration: clcf->handler = ngx_http_debug_pool_handler)",
+      "modules/ngx_debug_pool/ngx_http_debug_pool_module.c:60-97 (handler with no auth check)",
+      "modules/ngx_debug_pool/ngx_http_debug_pool_module.c:124 (PID disclosure: ngx_sprintf(p, NGX_POOL_PID_FORMAT, ngx_pid))",
+      "modules/ngx_debug_pool/ngx_http_debug_pool_module.c:132-134 (function names and allocation stats leaked: stat->func)"
+    ],
+    "remediation": "Add access control checks to the handler. This is a debug module and should never be exposed to untrusted networks. At minimum, add documentation requiring location-level access controls (allow/deny). Ideally, add a compile-time guard so this module is only available in debug builds, or add an explicit access control mechanism within the module.",
+    "verified": true
+  },
+  {
+    "severity": "HIGH",
+    "location": "modules/ngx_debug_timer/ngx_http_debug_timer_module.c",
+    "title": "Unauthenticated debug_timer Handler Leaks Heap Pointers, Function Pointers, and Connection Data Addresses",
+    "description": "The ngx_http_debug_timer_handler (line 62) exposes raw memory addresses of internal nginx data structures to any HTTP client without authentication. The handler is registered via the 'debug_timer' directive (line 201: clcf->handler = ngx_http_debug_timer_handler). The response includes for each active timer event: the rbtree node pointer address (line 179: %p for 'node'), the timer value, the event structure pointer address (line 179: %p for 'ev'), the event data pointer address (line 179: %p for 'ev->data', which is typically a ngx_connection_t*), the event handler function pointer address (line 179: %p for 'ev->handler'), and the event action string. The PID is also disclosed (line 167).",
+    "impact": "This is a critical information disclosure for exploit development. An unauthenticated remote attacker obtains: (1) Raw heap addresses (node, ev, ev->data pointers) that directly defeat ASLR, enabling reliable exploitation of any separate memory corruption vulnerability. (2) Function pointer addresses (ev->handler) that reveal the exact base address of the nginx binary in memory, defeating PIE/ASLR for code gadget location. (3) The connection data pointers that reveal where connection structures are allocated in the heap, providing precise targets for use-after-free or heap overflow attacks. (4) The PID of the worker process. Combined with any memory corruption bug (buffer overflow, use-after-free), these leaked addresses make exploitation trivially reliable.",
+    "attack_path": "1. Attacker discovers the debug_timer endpoint.\n2. Attacker sends GET request.\n3. Handler at line 62 executes with no auth check (only method check at line 68).\n4. Line 82: ngx_http_debug_timer_buf builds the response.\n5. Lines 147-154: The entire timer rbtree is traversed, collecting all timer nodes.\n6. Lines 171-181: For each timer, raw pointer values are formatted with %p into the response: the rbtree node address, the derived event struct address, the event->data address (connection pointer), and the event->handler function pointer.\n7. Attacker receives all pointer values, defeating ASLR completely.\n8. Attacker uses leaked addresses to calculate base addresses of heap regions and code sections for exploitation of any separate vulnerability.",
+    "evidence": [
+      "modules/ngx_debug_timer/ngx_http_debug_timer_module.c:201 (handler registration: clcf->handler = ngx_http_debug_timer_handler)",
+      "modules/ngx_debug_timer/ngx_http_debug_timer_module.c:62-99 (handler with no auth check)",
+      "modules/ngx_debug_timer/ngx_http_debug_timer_module.c:139-145 (format string leaking 4 raw pointers: timers[i] %p, ev %p, data %p, handler %p)",
+      "modules/ngx_debug_timer/ngx_http_debug_timer_module.c:173 (event pointer derived from rbtree node via offsetof calculation)",
+      "modules/ngx_debug_timer/ngx_http_debug_timer_module.c:179-181 (raw pointers written to response: node, ev, ev->data, ev->handler)"
+    ],
+    "remediation": "This handler must not be accessible to untrusted clients under any circumstances. Either: (1) Remove this module from production builds entirely. (2) Add mandatory access control within the module that restricts access to localhost only. (3) At minimum, replace raw pointer output (%p) with anonymized or offset-based identifiers that don't reveal actual virtual addresses. The handler should also be guarded by a compile-time NGX_DEBUG flag.",
+    "verified": true
+  },
+  {
+    "severity": "MEDIUM",
+    "location": "modules/mod_common/ngx_comm_encrypt.c",
+    "title": "Misleading 'encrypt' Module Provides Only MD5 Hashing with No Actual Encryption",
+    "description": "The ngx_comm_encrypt module (ngx_comm_encrypt.c and ngx_comm_encrypt.h) is named 'encrypt' but only provides an MD5 hashing function (ngx_comm_md5_string at line 11). MD5 is cryptographically broken - it is vulnerable to collision attacks (demonstrated practically since 2004) and preimage attacks are increasingly feasible. The function computes a raw MD5 hash without any salt, key, or HMAC construction. Any code relying on this module for security purposes (authentication tokens, integrity verification, password hashing) is using a fundamentally insecure primitive. The misleading module name 'encrypt' may lead developers to trust it for security-sensitive operations where actual encryption (confidentiality) or a secure hash (SHA-256+) is required.",
+    "impact": "If this MD5 function is used for: (1) Authentication token generation - tokens can be forged via collision attacks. (2) Data integrity verification - data can be tampered with while preserving the hash. (3) Password storage - passwords can be recovered via rainbow tables (no salt). (4) Any operation where 'encryption' is expected - data remains in plaintext as this only hashes, providing no confidentiality. The severity depends on how downstream code uses this function, but the module name actively misleads developers into a false sense of security.",
+    "attack_path": "1. Developer sees module named 'ngx_comm_encrypt' and uses ngx_comm_md5_string for security-sensitive operations.\n2. MD5 hash is computed without salt (lines 16-18: direct md5_update with src->data).\n3. For integrity checking: attacker crafts MD5 collision to bypass validation.\n4. For token generation: attacker uses rainbow tables or brute force on the unsalted 128-bit MD5 space.\n5. For any 'encryption' use: data is never actually encrypted, only hashed - no confidentiality provided.",
+    "evidence": [
+      "modules/mod_common/ngx_comm_encrypt.c:11-21 (only function is MD5 hash, no actual encryption)",
+      "modules/mod_common/ngx_comm_encrypt.h:10-11 (NGX_COMM_MD5_HEX_LEN = 32, NGX_COMM_MD5_BIN_LEN = 16)",
+      "modules/mod_common/ngx_comm_encrypt.c:16-18 (unsalted MD5: ngx_md5_update with raw src data)"
+    ],
+    "remediation": "1. Rename the module from 'encrypt' to 'hash' or 'digest' to avoid misleading developers. 2. Add a SHA-256 or SHA-512 alternative function. 3. If the MD5 function is used for security purposes (not just checksumming), replace with HMAC-SHA256 or a proper KDF (bcrypt/scrypt/argon2 for passwords). 4. Add salt parameter support for any hashing used in security contexts. 5. Document clearly that this function must not be used for cryptographic security.",
+    "verified": true
+  }
+]

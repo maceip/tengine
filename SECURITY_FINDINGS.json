@@ -1,0 +1,99 @@
+[
+  {
+    "severity": "MEDIUM",
+    "location": "modules/ngx_http_upstream_dynamic_module/ngx_http_upstream_dynamic_module.c",
+    "title": "DNS Response Accepted Without Address Validation Enables Upstream Traffic Redirection",
+    "description": "The ngx_http_upstream_dynamic_handler callback accepts any IP address returned by DNS resolution and directly replaces pc->sockaddr without validation. There is no check that the resolved address falls within an acceptable range (e.g., blocking private/internal IP ranges), no DNSSEC verification, and no address pinning. When DNS is poisoned or the authoritative DNS server for an upstream hostname is compromised, the module will redirect all proxied traffic to an attacker-controlled server. Unlike standard nginx which resolves DNS once at startup, this module re-resolves on every request, creating a persistent attack surface. The fallback mechanisms (stale, shutdown, next) only trigger on resolution FAILURE, not on successful resolution to a malicious IP.",
+    "impact": "An attacker who can poison DNS or compromise the DNS infrastructure for any upstream hostname configured with dynamic_resolve can redirect all proxied traffic to their server. This enables: (1) theft of authentication tokens, cookies, and request bodies sent to the upstream; (2) Server-Side Request Forgery by resolving to internal/private IPs (169.254.x.x, 10.x.x.x, etc.); (3) serving malicious responses to clients through the trusted proxy.",
+    "attack_path": [
+      "1. Administrator configures 'upstream backend { server backend.example.com:8080; dynamic_resolve; }' with a legitimate hostname",
+      "2. Attacker performs DNS cache poisoning or compromises the authoritative DNS for backend.example.com",
+      "3. DNS now resolves backend.example.com to attacker-controlled IP 5.6.7.8",
+      "4. Next client request triggers ngx_http_upstream_get_dynamic_peer which calls ngx_resolve_name",
+      "5. ngx_http_upstream_dynamic_handler receives the poisoned resolution, copies attacker IP into pc->sockaddr (line 306-339)",
+      "6. ngx_http_upstream_connect sends the proxied request (with auth headers, cookies, body) to 5.6.7.8",
+      "7. Attacker receives the full request and can respond with malicious content"
+    ],
+    "evidence": [
+      "modules/ngx_http_upstream_dynamic_module/ngx_http_upstream_dynamic_module.c:289 - csockaddr = ctx->addrs[0].sockaddr (no validation of resolved address)",
+      "modules/ngx_http_upstream_dynamic_module/ngx_http_upstream_dynamic_module.c:306 - ngx_memcpy(sockaddr, csockaddr, socklen) copies attacker-controlled address",
+      "modules/ngx_http_upstream_dynamic_module/ngx_http_upstream_dynamic_module.c:337 - pc->sockaddr = sockaddr directly replaces peer address",
+      "modules/ngx_http_upstream_dynamic_module/ngx_http_upstream_dynamic_module.c:404 - ngx_http_upstream_connect(r, u) connects to the unvalidated address",
+      "modules/ngx_http_upstream_dynamic_module/ngx_http_upstream_dynamic_module.c:264 - fail_check only set on resolution FAILURE (ctx->state != 0), not on malicious success"
+    ],
+    "remediation": "Add address validation in ngx_http_upstream_dynamic_handler before accepting resolved addresses: (1) reject private/reserved IP ranges (RFC 1918, link-local, loopback) unless explicitly allowed; (2) support an allow-list of acceptable IP ranges via configuration; (3) optionally support DNS response pinning or certificate validation for the upstream connection to detect MITM via DNS.",
+    "verified": true
+  },
+  {
+    "severity": "MEDIUM",
+    "location": "modules/ngx_multi_upstream_module/ngx_http_multi_upstream.c",
+    "title": "Cross-Client Response Misdirection via Shared Upstream Connection Multiplexing",
+    "description": "The multi-upstream module multiplexes multiple client requests over a single backend TCP connection. Response routing from the shared connection back to individual clients relies entirely on the protocol parser correctly setting multi_c->cur via request ID correlation. A compromised or malicious upstream server can send responses with forged request IDs, causing one client's response data to be delivered to a different client. The read handler at ngx_http_multi_upstream_read_handler reads data from the shared backend connection into a single shared buffer (fake_u->buffer), and the protocol parser (e.g., Dubbo) sets multi_c->cur to identify the target client. There is no integrity verification that the response actually belongs to the indicated request beyond the parser's ID lookup. The null check at line 430 only prevents crashes when cur is unset, not misdirection when it is set to the wrong request.",
+    "impact": "Cross-client data leakage: a compromised backend microservice can cause response data intended for one client to be delivered to a different client sharing the same upstream connection. This enables: (1) theft of confidential response data (API responses, personal data); (2) session confusion attacks; (3) cache poisoning if responses are cached per-client. In microservice architectures using Dubbo multiplexing, a single compromised service can exfiltrate data from all other clients using the same upstream pool.",
+    "attack_path": [
+      "1. Client A and Client B both have requests multiplexed on the same backend connection via ngx_http_multi_upstream_get_peer (line 305-308)",
+      "2. Both requests are added to multi_c->data list via ngx_http_multi_upstream_add_data",
+      "3. Backend reads arrive in ngx_http_multi_upstream_read_handler into shared fake_u->buffer (line 358-366)",
+      "4. Malicious upstream sends response for Client B's request but forges the request ID to match Client A's request",
+      "5. Protocol parser sets multi_c->cur = Client_A (line 437) based on the forged ID",
+      "6. Response data (intended for B, containing B's sensitive data) is delivered to Client A via ngx_http_multi_upstream_send_response (line 459)",
+      "7. Client A receives Client B's confidential response data"
+    ],
+    "evidence": [
+      "modules/ngx_multi_upstream_module/ngx_http_multi_upstream.c:437 - real_r = multi_c->cur (response routing depends solely on parser-set cur)",
+      "modules/ngx_multi_upstream_module/ngx_http_multi_upstream.c:358 - b = &fake_u->buffer (single shared buffer for all multiplexed requests)",
+      "modules/ngx_multi_upstream_module/ngx_http_multi_upstream.c:403 - rc = u->process_header(fake_r) (parser identifies target request, no secondary validation)",
+      "modules/ngx_multi_upstream_module/ngx_multi_upstream_module.h:33 - void *cur (untyped pointer set by external parser with no integrity check)",
+      "modules/mod_dubbo/ngx_http_dubbo_module.c:1369 - multi_c->cur = multi_r->data (set from request ID lookup, forgeable by upstream)"
+    ],
+    "remediation": "Add integrity verification to response-request binding: (1) maintain a per-connection sequence or nonce that the upstream must echo back, independent of the application-layer request ID; (2) add bounds checking that multi_c->cur points to a request that is actually in the multi_c->data list; (3) consider per-request response buffers instead of a shared buffer to limit the blast radius of misdirection; (4) log and alert on request ID mismatches.",
+    "verified": true
+  },
+  {
+    "severity": "MEDIUM",
+    "location": "modules/mod_xudp/ngx_xudp_module.c",
+    "title": "Stack Buffer Overflow via VLA in xudp Log Callback with Unchecked Size Parameter",
+    "description": "The ngx_xudp_log function at line 974 uses a Variable Length Array (VLA) 'char buffer[size + 1]' allocated on the stack, where 'size' is an int parameter from the xudp library's log callback interface. There is no bounds checking on the size parameter before the stack allocation. If the xudp library calls this callback with a very large size (e.g., triggered by processing a malformed packet that generates a large log message), the VLA allocation will overflow the stack. Additionally, when size equals INT_MAX, the expression 'size + 1' causes signed integer overflow (undefined behavior in C), potentially resulting in a zero-byte or negative-size stack allocation followed by a memcpy of INT_MAX bytes, causing a massive stack buffer overflow. The function is registered as the xudp engine's log callback at line 396 and is called during packet processing.",
+    "impact": "Stack-based buffer overflow leading to potential code execution. An attacker who can trigger large or specially crafted log messages through the xudp engine (e.g., by sending malformed UDP/QUIC packets that cause verbose error logging) could overwrite the stack return address and achieve arbitrary code execution in the context of the nginx worker process.",
+    "attack_path": [
+      "1. Attacker sends crafted UDP packets to an xudp-enabled listener",
+      "2. xudp library processes the packets and encounters a condition that generates a log message",
+      "3. xudp library calls ngx_xudp_log callback (registered at line 396) with attacker-influenced size parameter",
+      "4. VLA 'char buffer[size + 1]' is allocated on the stack at line 977 without bounds checking",
+      "5. If size is very large: stack overflow due to oversized allocation",
+      "6. If size == INT_MAX: integer overflow in 'size + 1' causes undersized allocation, then memcpy(buffer, buf, size) at line 978 writes beyond stack frame",
+      "7. Stack return address and saved registers are overwritten, enabling code execution"
+    ],
+    "evidence": [
+      "modules/mod_xudp/ngx_xudp_module.c:977 - char buffer [size + 1]; (VLA with unchecked size, potential integer overflow)",
+      "modules/mod_xudp/ngx_xudp_module.c:978 - memcpy(buffer, buf, size); (copies 'size' bytes into potentially undersized stack buffer)",
+      "modules/mod_xudp/ngx_xudp_module.c:396 - ngx_xudp_conf.log_cb = ngx_xudp_log; (callback registration, called during packet processing)"
+    ],
+    "remediation": "Replace the VLA with a fixed-size stack buffer with a reasonable maximum (e.g., 4096 bytes) and truncate oversized messages, or use heap allocation via ngx_palloc for the buffer. Add a bounds check: if (size <= 0 || size > MAX_LOG_SIZE) return 0; before any buffer operations. This eliminates both the stack overflow and integer overflow vectors.",
+    "verified": true
+  },
+  {
+    "severity": "MEDIUM",
+    "location": "modules/ngx_multi_upstream_module/ngx_http_multi_upstream_module.c",
+    "title": "Use-After-Free Risk in Multi-Upstream Leak List When Frontend Disconnects During Active Transfer",
+    "description": "In ngx_http_multi_upstream_free_peer (line 550-573), when a frontend client disconnects while response data is still pending in multi_r->out chains, the multi_r is moved to the leak_list rather than being immediately freed. The multi_r->data pointer still references the now-finalized ngx_http_request_t of the disconnected client. While the leak_list cleanup (ngx_multi_cleanup and ngx_multi_clean_leak) does not directly dereference multi_r->data, the multi_r->out chains contain buffer references (ngx_buf_t pointers) that may reference shared memory regions from the upstream connection's receive buffer (fake_u->buffer). If the upstream connection continues processing and overwrites this shared buffer for a subsequent request's response, the leak_list's out chains reference stale buffer content. During cleanup via ngx_destroy_pool, the pool destructor processes these chains, and any buffer tag or cleanup handlers attached to them operate on data that has been overwritten with a different client's response data.",
+    "impact": "Potential information disclosure where response data fragments from one client's upstream response are present in buffer regions referenced by another client's cleanup path. In a worst case, if pool cleanup handlers process the stale buffer content (e.g., for cache operations or logging), data from a different client's response may be logged, cached, or otherwise exposed.",
+    "attack_path": [
+      "1. Client A and Client B share upstream connection via multi-upstream multiplexing",
+      "2. Client A receives partial response, multi_r->out chains reference regions of fake_u->buffer",
+      "3. Client A disconnects abruptly (TCP RST or timeout)",
+      "4. ngx_http_multi_upstream_free_peer moves multi_r to leak_list because out chains have data (len > 0, line 569-571)",
+      "5. Upstream connection continues receiving Client B's response into the same fake_u->buffer",
+      "6. Buffer regions previously referenced by Client A's out chains are now overwritten with Client B's data",
+      "7. When backend connection closes, ngx_multi_cleanup processes leak_list and destroys pools containing references to now-stale buffer content"
+    ],
+    "evidence": [
+      "modules/ngx_multi_upstream_module/ngx_http_multi_upstream_module.c:569-571 - ngx_queue_insert_tail(&multi_c->leak_list, &multi_r->backend_queue) moves to leak_list when out chains have data",
+      "modules/ngx_multi_upstream_module/ngx_http_multi_upstream_module.c:562-564 - multi_r->out chain buffers reference shared upstream buffer regions",
+      "modules/ngx_multi_upstream_module/ngx_http_multi_upstream.c:358-366 - fake_u->buffer is shared across all multiplexed requests",
+      "modules/ngx_multi_upstream_module/ngx_multi_upstream_module.c:59-72 - ngx_multi_cleanup destroys leak_list pools without invalidating buffer references"
+    ],
+    "remediation": "When moving multi_r to leak_list, nullify or detach the out chain buffer references to prevent stale data access. Alternatively, copy the pending output data into the multi_r's own pool before moving to leak_list, ensuring the data is independent of the shared upstream buffer. Add a flag to multi_r indicating it is in leak state, and ensure no code path dereferences multi_r->data after the frontend request is finalized.",
+    "verified": true
+  }
+]
